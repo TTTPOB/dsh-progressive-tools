@@ -180,8 +180,8 @@ describe('native deferred bridge', () => {
       ...adapter.captured?.messages ?? [],
     ]
     expect(getCurrentTools(transcript).map(tool => tool.name)).toEqual([SEARCH_TOOLS_NAME, DESCRIBE_TOOLS_NAME, 'pwsh'])
-    expect(resolveTranscriptTools(transcript, true)).toMatchObject({
-      anchorsAdditions: true,
+    expect(resolveTranscriptTools(transcript, 'additions')).toMatchObject({
+      foldedSystemMessages: 1,
       requestTools: [{ name: SEARCH_TOOLS_NAME }, { name: DESCRIBE_TOOLS_NAME }],
     })
     await ctx.fiber.dispose()

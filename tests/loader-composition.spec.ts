@@ -4,18 +4,18 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Include, { applyEntryPatches, entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import Include, { applyEntryPatches } from '@deepseek-ai/cordis-plugin-include'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import * as yaml from 'js-yaml'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
 import LlmRuntime, { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
+import { mountSessions, sessionFor, nativeExceptions, Prompt as SystemPrompt, ToolRuntime } from './registry-fixture.ts'
+import { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
 import * as SourceNative from '../src/native.ts'
 import * as SourcePtc from '../src/ptc.ts'
 import * as SourceDiscovery from '../src/index.ts'
@@ -48,13 +48,13 @@ class FixtureRuntime extends PtcRuntime {
     return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 30_000 }
   }
   run(_request: PtcRunRequest): Promise<PtcRunResult> {
-    return Promise.resolve({ logs: [] })
+    return Promise.resolve({ output: [] })
   }
 }
 
 const FixturePlugin = {
   name: 'progressive-tools-loader-fixture',
-  inject: ['tools', 'systemPrompt'],
+  inject: ['tools', 'systemPrompt', 'sessions', 'sessionData', 'progressiveTools'],
   async apply(ctx: Context) {
     ctx.tools.register(defineTool({
       name: 'fixture_weather',
@@ -73,12 +73,12 @@ const FixturePlugin = {
     await ctx.plugin(FixtureRuntime)
 
     const mountMode = async (id: string, mode: 'native' | 'ptc') => {
-      const session = Session.create(SessionId(id))
+      const session = await sessionFor(ctx, id)
       const agent = { id: session.id, session } as unknown as Agent
       const scoped = createScope(ctx, agent)
       Object.assign(agent, { ctx: scoped.ctx })
       await scoped.ctx.plugin(mode === 'native' ? Native : Ptc, { ptcNativeTools: ptcExceptions })
-      return { agent, assembly: await ctx.systemPrompt.assemble({ scope: agent }) }
+      return { agent, assembly: await ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) }) }
     }
     const code = await mountMode('loader-discovery-code', 'ptc')
     const native = await mountMode('loader-discovery-native', 'native')
@@ -117,18 +117,17 @@ describe('dsh-progressive-tools real Loader composition', () => {
   it.each([
     { selection: 'all', ptcNativeTools: [] },
     { selection: 'mcp', ptcNativeTools: [] },
-    ...process.env.DSH_FORK_PTC_NATIVE === '1' ? [{ selection: 'all', ptcNativeTools: ['fixture_write'] }] : [],
+    ...nativeExceptions ? [{ selection: 'all', ptcNativeTools: ['fixture_write'] }] : [],
   ])('loads independently with $selection disclosure and PTC exceptions $ptcNativeTools', async ({ selection, ptcNativeTools }) => {
     ptcExceptions = ptcNativeTools
     root = await mkdtemp(join(tmpdir(), 'dsh-progressive-tools-loader-'))
     const configPath = join(root, 'cordis.yml')
     const parsed = yaml.load(
       await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'),
-      { schema: entryListSchema },
     )
     if (!Array.isArray(parsed)) throw new Error('bundle patch must be a top-level array')
     const warnings: string[] = []
-    const bundleRows = applyEntryPatches([], parsed as PatchOptions[], (message, ...args) => {
+    const { data: bundleRows } = applyEntryPatches([], parsed as PatchOptions[], (message, ...args) => {
       warnings.push([message, ...args].join(' '))
     })
     expect(warnings).toEqual([])
@@ -139,9 +138,10 @@ describe('dsh-progressive-tools real Loader composition', () => {
       { id: 'tools', name: 'test-tools' },
       ...bundleRows.map(row => ({ ...row, config: { maxSearchResults: 1, toolDisclosureRules: selection === 'mcp' ? [{ glob: '*', disclosure: 'eager' }, { glob: 'mcp__*', disclosure: 'deferred' }] : [] } })),
       { id: 'fixture', name: 'test-fixture' },
-    ], { schema: entryListSchema, noRefs: true }))
+    ], { noRefs: true }))
 
     const ctx = new Context()
+    await mountSessions(ctx)
     context = ctx
     ctx.baseUrl = pathToFileURL(root).href + '/'
     await ctx.plugin(Loader)

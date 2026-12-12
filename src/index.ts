@@ -8,13 +8,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-ptc-runtime'
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
-import { scopeOf } from '@deepseek-ai/dsh-scope'
+import { scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope'
 import {
   RUN_CODE_NAME,
   defineTool,
 } from '@deepseek-ai/dsh-tools'
-import type { JsonSchemaNode, ToolDefinition, ToolExecutor, ToolPromptSection, ToolBatchInput, ToolBatchResult, ResolvedToolSet } from '@deepseek-ai/dsh-tools'
-import { renderToolsSdk, renderToolsSdkPy } from '@deepseek-ai/dsh-tool-executor-ptc'
+import type { JsonSchemaNode, ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools'
+import { renderToolsSdk, type PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -181,9 +181,9 @@ function isDeferred(definition: ToolDefinition, config: ResolvedConfig): boolean
 }
 
 /** One scope's deferred catalog, projected from ToolRuntime's authoritative view. */
-function catalog(ctx: Context, scope: ScopeKey | undefined, config: ResolvedConfig, toolSet: ResolvedToolSet | undefined): CatalogTool[] {
+function catalog(ctx: Context, scope: ScopeKey | undefined, config: ResolvedConfig, toolStep: ToolStep | undefined): CatalogTool[] {
   const result: CatalogTool[] = []
-  for (const definition of ctx.tools.definitions(scope, toolSet).filter(definition => ctx.tools.executable(definition.name, scope, toolSet) === definition)) {
+  for (const definition of ctx.progressiveTools.definitions(scope, toolStep)) {
     const schema = sdkSchema(definition)
     if (!isDeferred(definition, config)) continue
     result.push({
@@ -286,7 +286,7 @@ function queryText(query: string | undefined, maxChars: number): string {
   return normalized.length === 0 ? '*' : searchableText(normalized)
 }
 
-/** SDK schema shape consumed by both first-party renderers. */
+/** SDK schema shape consumed by the registry renderer. */
 function sdkSchema(definition: ToolDefinition): CatalogTool {
   return {
     name: definition.name,
@@ -304,7 +304,6 @@ function renderSdk(ctx: Context, schemas: CatalogTool[]): { language: string; sd
   }
   switch (runtime.language) {
     case 'typescript': return { language: runtime.language, sdk: renderToolsSdk(schemas, runtime.programFormat) }
-    case 'python': return { language: runtime.language, sdk: renderToolsSdkPy(schemas) }
     default: {
       throw new Error('dsh-progressive-tools: unsupported code runtime language '
         + JSON.stringify(runtime.language))
@@ -332,10 +331,16 @@ function discoveryInstructions(mode: PresentationMode): string {
   ].join('\n')
 }
 
-/** Host-owned disclosure configuration shared by every scoped executor. */
+/** A scoped root and the presentation it owns. */
+type Root = 'native' | PtcToolRegistry
+
+/** Presentation and discovery shared by the installed roots. */
 export interface ProgressiveTools {
-  /** Wrap a selected executor without changing its execution authority. */
-  wrap(executor: ToolExecutor, mode: PresentationMode, scope?: ScopeKey): ToolExecutor
+  mount(owner: Context, root: Root): void
+  definitions(scope?: ScopeKey, toolStep?: ToolStep): readonly ToolDefinition[]
+  renderSdk(owner: Context, bindings: readonly ToolDefinition[]): string
+  isNative(scope?: ScopeKey): boolean
+  eager(definition: ToolDefinition): boolean
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -344,26 +349,18 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** Compose presentation filtering with the scoped executor's batch implementation. */
-export class ProgressiveExecutor implements ToolExecutor {
-  readonly sections: readonly ToolPromptSection[]
-  private readonly delegate: ToolExecutor
-
-  constructor(ctx: Context, executor: ToolExecutor, mode: PresentationMode) {
-    this.delegate = ctx.progressiveTools.wrap(executor, mode, scopeOf(ctx))
-    this.sections = this.delegate.sections ?? []
-  }
-
-  describe(tools: readonly ToolDefinition[]) { return this.delegate.describe(tools) }
-  execute(input: ToolBatchInput): Promise<ToolBatchResult> { return this.delegate.execute(input) }
-}
-
 /** Register discovery tools and the all-mode stable presentation projection. */
 export function apply(ctx: Context, config: Config): void {
   const resolved = resolveConfig(config)
-  const presentationModes = new WeakMap<object, PresentationMode>()
-  const modeFor = (agent: object | undefined, nested: boolean): PresentationMode =>
-    agent === undefined ? nested ? 'ptc' : 'native' : presentationModes.get(agent) ?? (nested ? 'ptc' : 'native')
+  const roots = new WeakMap<ScopeKey, Root>()
+  const globalKey = {}
+  function rootFor(scope?: ScopeKey): Root | undefined {
+    for (const key of scopeChainOf(scope)) {
+      const root = roots.get(key)
+      if (root !== undefined) return root
+    }
+    return roots.get(globalKey)
+  }
 
   const searchTool = defineTool({
     name: SEARCH_TOOLS_NAME,
@@ -401,7 +398,7 @@ export function apply(ctx: Context, config: Config): void {
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1)) {
         throw new Error('search_tools limit must be a positive safe integer')
       }
-      const tools = catalog(ctx, exec.agent, resolved, exec.toolSet)
+      const tools = catalog(ctx, exec.agent, resolved, exec.toolStep)
       const catalogMatches: SearchMatch[] = tools.map(tool => ({
         name: tool.name,
         description: summarize(tool.description, resolved.maxSummaryChars),
@@ -472,14 +469,14 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
       const names = [...new Set(args.names)]
-      const tools = catalog(ctx, exec.agent, resolved, exec.toolSet)
+      const tools = catalog(ctx, exec.agent, resolved, exec.toolStep)
       const byName = new Map(tools.map(tool => [tool.name, tool]))
       const absent = names.filter(toolName => !byName.has(toolName))
       if (absent.length > 0) {
         const controls = absent.filter(toolName => DISCOVERY_NAMES.has(toolName))
         const eager = absent.filter(toolName => {
           if (DISCOVERY_NAMES.has(toolName)) return false
-          const definition = ctx.tools.executable(toolName, exec.agent, exec.toolSet)
+          const definition = ctx.progressiveTools.definitions(exec.agent, exec.toolStep).find(tool => tool.name === toolName)
           return definition !== undefined && !isDeferred(definition, resolved)
         })
         const missingCount = absent.length - eager.length - controls.length
@@ -508,7 +505,7 @@ export function apply(ctx: Context, config: Config): void {
           output: structuredClone(tool.output) as unknown as JsonValue,
         })),
       }
-      if (modeFor(exec.agent, exec.parent !== undefined) === 'native') {
+      if (rootFor(exec.agent) === 'native') {
         return Promise.resolve(boundedResult(result, resolved.maxResultBytes, DESCRIBE_TOOLS_NAME))
       }
       const rendered = renderSdk(exec.agent?.ctx ?? ctx, selected)
@@ -542,14 +539,14 @@ export function apply(ctx: Context, config: Config): void {
       if (graphemes(args.name).length > resolved.maxToolNameChars) {
         throw new Error(`invoke_tool name exceeds the configured ${String(resolved.maxToolNameChars)}-character limit`)
       }
-      const available = new Set(catalog(ctx, exec.agent, resolved, exec.toolSet).map(tool => tool.name))
+      const available = new Set(catalog(ctx, exec.agent, resolved, exec.toolStep).map(tool => tool.name))
       if (!available.has(args.name)) {
         throw new Error(`invoke_tool received unknown or unavailable tool ${JSON.stringify(args.name)}`)
       }
       const batch = await ctx.tools.execute({
         calls: [{ type: 'tool-call', id: ToolCallId(`${String(exec.callId)}:invoke`), name: args.name, arguments: JSON.stringify(args.arguments) }],
         ...exec.agent === undefined ? {} : { agent: exec.agent },
-        ...exec.toolSet === undefined ? {} : { toolSet: exec.toolSet },
+        ...exec.toolStep === undefined ? {} : { toolStep: exec.toolStep },
         signal: exec.signal,
       })
       for (const context of batch.additionalContexts) exec.deferContext(context)
@@ -564,17 +561,21 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(searchTool)
   ctx.tools.register(describeTool)
   ctx.tools.register(invokeTool)
-  const definitions = [searchTool, describeTool]
+  const controls = [searchTool, describeTool]
   const stepTools = new Map<string, ReadonlyMap<string, ToolSchema>>()
-  ctx.on('system-prompt/assemble', async (_presentation, context, next) => {
-    const presentation = await next()
-    const scope = context.scope
-    if (scope !== undefined && 'id' in scope && typeof scope.id === 'string') {
-      stepTools.set(scope.id, new Map(ctx.tools.definitions(scope, context.toolSet)
-        .filter(tool => ctx.tools.executable(tool.name, scope, context.toolSet) === tool).map(tool => [tool.name, sdkSchema(tool)])))
+  const eager = (definition: ToolDefinition) => !isDeferred(definition, resolved)
+  function validate(tools: readonly ToolDefinition[], mode: PresentationMode) {
+    for (const expected of mode === 'native' ? [...controls, invokeTool] : controls) {
+      let actual = tools.find(tool => tool.name === expected.name)
+      while (actual && actual !== expected) actual = actual.origin
+      if (!actual) throw new Error('dsh-progressive-tools: ' + expected.name + ' is unavailable or shadowed in this scope')
     }
-    return presentation
-  })
+    for (const name of resolved.eagerTools) {
+      if (!tools.some(tool => tool.name === name)) {
+        throw new Error('dsh-progressive-tools: eager tool ' + JSON.stringify(name) + ' is not visible in this scope')
+      }
+    }
+  }
   installNativeDeferredBridge(ctx, {
     available: options => options.sessionId === undefined ? undefined : stepTools.get(options.sessionId),
     describe: DESCRIBE_TOOLS_NAME,
@@ -582,41 +583,49 @@ export function apply(ctx: Context, config: Config): void {
     progressive: new Set([SEARCH_TOOLS_NAME, DESCRIBE_TOOLS_NAME, INVOKE_TOOL_NAME]),
   })
   ctx.provide('progressiveTools', {
-    wrap(executor, mode, scope) {
-      const select = (tools: readonly ToolDefinition[]) => {
-        for (const expected of [...definitions, ...mode === 'native' ? [invokeTool] : []]) {
-          if (!tools.includes(expected)) throw new Error(`dsh-progressive-tools: ${expected.name} is unavailable or shadowed in this scope`)
+    eager,
+    isNative: scope => rootFor(scope) === 'native',
+    mount(owner, root) {
+      const key = scopeOf(owner) ?? globalKey
+      owner.effect(() => {
+        roots.set(key, root)
+        return () => {
+          roots.delete(key)
+          if ('id' in key && typeof key.id === 'string') stepTools.delete(key.id)
         }
-        return tools.filter(tool => tool.name !== INVOKE_TOOL_NAME && !isDeferred(tool, resolved)
-          || mode === 'native' && tool === invokeTool)
-      }
-      const sections: ToolPromptSection[] = (executor.sections ?? []).map(section => section.name === 'tools:sdk'
-        ? { ...section, text: tools => typeof section.text === 'function' ? section.text(select(tools)) : section.text }
-        : section)
-      sections.push({ name: DISCOVERY_SECTION, order: ctx.systemPrompt.getSectionOrder('TOOLS_SDK'), text: discoveryInstructions(mode), interpolate: false })
-      return {
-        sections,
-        describe(tools) {
-          // Validate names without using registered definitions to build the step's surface.
-          for (const eagerName of resolved.eagerTools) {
-            if (!ctx.tools.definitions(scope).some(tool => tool.name === eagerName)
-              && !tools.some(tool => tool.name === eagerName)) {
-              throw new Error('dsh-progressive-tools: eager tool ' + JSON.stringify(eagerName) + ' is not visible in this scope')
-            }
+      })
+      owner.systemPrompt.section({
+        name: DISCOVERY_SECTION, order: owner.systemPrompt.getSectionOrder('TOOLS_SDK'), interpolate: false,
+        text: ({ scope, toolStep }) => {
+          if (rootFor(scope) !== root) return ''
+          if (root !== 'native') return root.declaredBy(toolStep) ? discoveryInstructions('ptc') : ''
+          const tools = toolStep?.declarations ?? ctx.tools.getAll(scope)
+          validate(tools, 'native')
+          if (scope !== undefined && 'id' in scope && typeof scope.id === 'string') {
+            stepTools.set(scope.id, new Map(tools.map(tool => [tool.name, sdkSchema(tool)])))
           }
-          const selected = select(tools)
-          const modelInput = executor.describe(tools)
-          const selectedNames = new Set(selected.map(tool => tool.name))
-          return mode === 'ptc' ? modelInput : {
-            ...modelInput,
-            schemas: modelInput.schemas.filter(schema => selectedNames.has(schema.name)).map(schema => ({ ...schema, deferLoading: false })),
-          }
+          return discoveryInstructions('native')
         },
-        execute(input) {
-          if (input.agent !== undefined) presentationModes.set(input.agent, mode)
-          return executor.execute(input)
-        },
+      })
+    },
+    definitions(scope, toolStep) {
+      scope ??= toolStep?.agent
+      if (toolStep && toolStep.agent !== scope) return []
+      const root = rootFor(scope)
+      if (root === undefined || root === 'native') {
+        const live = ctx.tools.getAll(scope)
+        return toolStep ? live.filter(tool => toolStep.declares(tool)) : live
       }
+      const live = root.bindings(scope)
+      if (!toolStep) return live
+      if (!root.declaredBy(toolStep)) return []
+      const declared = new Set(root.bindings(scope, toolStep))
+      return live.filter(tool => declared.has(tool))
+    },
+    renderSdk(owner, bindings) {
+      validate(bindings, 'ptc')
+      const selected = bindings.filter(tool => tool.name !== INVOKE_TOOL_NAME && eager(tool))
+      return renderSdk(owner, selected.map(sdkSchema)).sdk
     },
   })
 }

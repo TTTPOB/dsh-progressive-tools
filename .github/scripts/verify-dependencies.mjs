@@ -17,6 +17,10 @@ function packageAt(name, requireFrom) {
 const consumers = [root]
 for (const name of Object.keys(pkg.devDependencies).filter(name => name.startsWith('@deepseek-ai/dsh-') || name === 'dsh-workspace-overlay')) {
   const dependency = packageAt(name, root)
+  if (name.startsWith('@deepseek-ai/dsh-')) {
+    assert.equal(dependency.manifest.version, contract.baseline, name)
+    if (pkg.peerDependencies[name]) assert.equal(pkg.peerDependencies[name], contract.baseline, name)
+  }
   consumers.push(createRequire(dependency.path))
 }
 for (const [name, dependency] of Object.entries(contract.dependencies)) {

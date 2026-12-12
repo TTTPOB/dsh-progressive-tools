@@ -1,19 +1,25 @@
-/** Native executor with host-configured progressive presentation. @module */
+/** Native registry with host-configured progressive presentation. @module */
 import type { Context } from '@deepseek-ai/cordis'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { ProgressiveExecutor } from './index.ts'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import type {} from './index.ts'
 
-/** Native batch execution with a compact, stable declaration prefix. */
-export class ProgressiveNativeExecutor extends ProgressiveExecutor {
-  constructor(ctx: Context, maxParallel?: () => number) {
-    super(ctx, new NativeToolExecutor(ctx, maxParallel), 'native')
-  }
+interface PresentationTools {
+  setPresentationFilter?: (filter: (definition: ToolDefinition, scope?: ScopeKey) => boolean | 'eager') => () => void
 }
 
-export const name = 'progressive-native-executor'
+export const name = 'progressive-native-registry'
 export const inject = ['tools', 'systemPrompt', 'progressiveTools']
 
-/** Select this executor instead of the upstream native executor in the same scope. */
+/** Select this registry instead of the upstream native registry in the same scope. */
 export function apply(ctx: Context): void {
-  ctx.tools.setExecutor(new ProgressiveNativeExecutor(ctx))
+  const tools: Context['tools'] & PresentationTools = ctx.tools
+  if (typeof tools.setPresentationFilter !== 'function') {
+    throw new Error('dsh-progressive-tools/native requires tools.setPresentationFilter from the DSH fork')
+  }
+  ctx.tools.setRoot(new NativeToolRegistry())
+  ctx.progressiveTools.mount(ctx, 'native')
+  tools.setPresentationFilter((definition, scope) => !ctx.progressiveTools.isNative(scope)
+    || (ctx.progressiveTools.eager(definition) ? 'eager' : false))
 }

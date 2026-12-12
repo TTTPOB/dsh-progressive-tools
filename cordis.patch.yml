@@ -1,5 +1,5 @@
 # Register discovery once on the host plane. Each preset must also select
-# dsh-progressive-tools/native or dsh-progressive-tools/ptc as its executor.
+# dsh-progressive-tools/native or dsh-progressive-tools/ptc as its root registry.
 - insert:
     - id: progressive-tools
       name: dsh-progressive-tools

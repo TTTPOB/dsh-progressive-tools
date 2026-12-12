@@ -2,16 +2,16 @@
 
 [English](README.md) | 中文
 
-面向 DeepSeek Harness Native 与 PTC（Code）executor 的渐进式工具披露层。它只改变呈现层：即使本步可用的 ToolRuntime 目录注册、注销、限制或遮蔽非 eager 工具，模型可见的工具前缀仍保持稳定。
+面向 DeepSeek Harness Native 与 PTC（Code）根注册表的渐进式工具披露层。它只改变呈现层：即使本步可用的 ToolRuntime 目录注册、注销、限制或遮蔽非 eager 工具，模型可见的工具前缀仍保持稳定。
 
 
 ## 发布验证
 
-本地与 [Validate and release](.github/workflows/release.yml) 共用 `pnpm prepare:release`，使用 DSH `0.2.2-rc.5`、fork PTC executor 与 Cordis `4.1.0`；Native 协议测试使用 Pi AI `1.3.0-fork3` 回放请求记录。安装配套 fork PTC executor 后，运行 `DSH_FORK_PTC_NATIVE=1 pnpm test` 启用原生例外测试；官方包尚无 `ptcNativeTools`，这些测试保留但默认跳过。`pnpm release:pack && pnpm verify:consumer` 验证 tarball exports、正式 Host 包解析器下的共享 peers 和真实 Loader 激活，不启动 Host。Schemastery 作为插件运行依赖安装；仅有状态的 Cordis／DSH 服务需要与 Host 共享实例。
+本地与 [CI](.github/workflows/release.yml) 均使用 `pnpm prepare:release` 安装官方 DSH `0.3.0-rc.1` 和 Cordis `4.2.0`。Native 测试在官方包上模拟呈现钩子；解析到配套 fork 时自动测试真实钩子与原生例外。`pnpm release:pack && pnpm verify:consumer` 验证打包后的 PTC 注册表、共享 peers 与 Loader，不启动 Host。
 
 ## 安装与组装
 
-按照 [INSTALL.md](INSTALL.md) 组合 Node >=24.9 与 DSH 0.2.2-rc.5。主插件在 host plane 挂载一次，注册发现工具与共用披露配置；**每个 Agent preset** 还必须将上游 executor 行替换为 `dsh-progressive-tools/native` 或 `dsh-progressive-tools/ptc`，仅挂主插件不会接管呈现。同一作用域不得同时选择上游与 progressive executor。主插件依赖 `tools`、`systemPrompt` 和 `llm`；只有 PTC executor 依赖 `ptcRuntime`。它不会修改 Harness checkout。
+按照 [INSTALL.md](INSTALL.md) 组合 Node ^24.22.3 || >=26.13.1 与 DSH 0.3.0-rc.1。主插件在 host plane 挂载一次，注册发现工具与共用披露配置；**每个 Agent preset** 还必须将上游根注册表行替换为 `dsh-progressive-tools/native` 或 `dsh-progressive-tools/ptc`，仅挂主插件不会接管呈现。同一作用域不得同时选择上游与 progressive 根注册表。主插件依赖 `tools`、`systemPrompt` 和 `llm`；只有 PTC 根注册表依赖 `ptcRuntime`。它不会修改 Harness checkout。
 
 ```yaml
 - id: progressive-tools
@@ -50,7 +50,7 @@
 - **Regex：** 使用 JavaScript `new RegExp(source)` 语法，不加 `/pattern/` 分隔符或 flags。默认匹配子串；需要整名匹配时自行添加 `^` 和 `$`。非法正则及错误规则在加载配置时失败，直接调用 `apply` 也会校验。
 - **优先级：** 命中的规则 → 旧 `eagerTools` → 工具自身的 `deferLoading: true` → 默认 deferred。无规则时，所有非 eager 工具仍然延迟。显式 eager 规则和 `eagerTools` 可覆盖工具自身延迟标记；deferred 规则可覆盖 `eagerTools`。旧 eager 名称不可见时仍会让 assembly 失败，即使规则将其设为 deferred。
 - **控制工具：** 对 `search_tools`、`describe_tools`、`invoke_tool`、`run_code` 忽略所有规则，包括精确匹配。它们维持各模式和能力下的原有呈现；规则既不能隐藏，也不能强制暴露它们。
-- **本步作用域：** 规则可以匹配尚未注册的名称。Executor 只过滤本步传入的定义；发现与嵌套调用透传同一 `toolSet`。即使历史 describe 结果包含某工具，`when: false` 时也不能展示、发现或执行。eager 工具注册和移除会改变前缀，deferred 目录变动不会。
+- **本步作用域：** 发现和嵌套调用使用同一 `ToolStep`。本步新增或替换的定义从下一步开始可见；已撤销的定义立即退出目录。
 
 **迁移：** 已移除 `deferTools`；配置中只要包含该项就会明确报迁移错误。删除 `deferTools: all` 即保留默认行为；将 `deferTools: mcp` 替换为上例前两条规则。如果原来用 `eagerTools` 设置 MCP 例外，需要在 MCP deferred 规则**之后**添加精确 eager 规则，因为规则现在优先于旧列表。宽泛的 eager 规则也会覆盖工具自身的延迟标记，需要时应另加 deferred 例外。配置需显式更新；本包不会自动迁移已有安装。
 
@@ -62,7 +62,7 @@
 | Native，其他 API | `search_tools`、`describe_tools`、`invoke_tool`、eager 工具 | `invoke_tool({ name, arguments })` |
 | Code | `run_code` 与 core 配置的原生例外，SDK 声明发现与 eager binding | 后续 `run_code` 中调用 `tools[exactName](arguments)` |
 
-PTC 原生例外由 fork PTC executor 的 `ptcNativeTools: string[]` 配置选择，不属于 `tools` 或披露规则。本插件完整保留该 executor 返回的 wire schema，包括被设为 deferred 的原生例外，只裁剪 SDK。官方 DSH 可正常使用无例外模式；启用例外需要配套 fork `@deepseek-ai/dsh-tool-executor-ptc`。例外仍可通过完整 SDK 调用，且受本步 admission 和执行策略约束。
+Native 需要 fork 的 `ctx.tools.setPresentationFilter`。官方 DSH 支持无原生例外的 TypeScript PTC。非空 `ptcNativeTools` 需要 fork 的 `PtcToolRegistry.directCallInstruction`；请在 `/ptc` 行配置。例外即使设为 deferred，仍保留直接调用和程序内调用。
 
 `invoke_tool` 是能力兜底，不是第二套 Code transport。若解析后的模型同时支持会话中途的 system message 与 transcript 工具增量，插件会在 pi-ai 请求边界移除它。PTC 已有 `run_code`，因此不会暴露 `invoke_tool`。
 
@@ -73,7 +73,7 @@ PTC 原生例外由 fork PTC executor 的 `ptcNativeTools: string[]` 配置选�
 3. 后续模型步骤中，原生支持的 API 使用该精确名称与参数发起普通工具调用。插件从持久化请求历史重建成功的 `describe_tools` 结果，并把 schema 注入对应 tool-result 位置。不支持该能力的 Native API 使用稳定的 `invoke_tool({ name, arguments })` 兜底。Code 在后续 `run_code` 中调用 `tools[exactName](arguments)`。
 4. 执行时 ToolRuntime 重新解析当前作用域目录。仍存在且可见的工具正常运行；已删除、受限、被遮蔽或拼错的名称返回当前失败原因。
 
-搜索与描述使用 `ctx.tools.definitions(exec.agent, exec.toolSet)`，并以同一 admission 检查 `executable`。Search 仅返回名称、有界描述与计数元数据；describe 只返回选中名称的精确 schema，不暴露内部目录或呈现元数据。
+`ctx.progressiveTools.definitions(scope, toolStep)` 返回本步仍可执行的 Native 定义或 PTC 绑定，包含 deferred 工具。搜索只展示名称、有界描述和计数，描述只返回指定名称的 schema 和适用的 SDK 片段。
 
 协议不维护可变 reveal 集合：搜索不会解锁能力。每次请求都从历史 describe 调用/结果对重建 Native 披露，再与本步定义求交；缺失本步元数据时不恢复未经核实的历史 schema，继续使用发现与兜底调用。
 
@@ -99,7 +99,7 @@ An unavailable call fails with the current ToolRuntime reason.
 
 ### Code
 
-线路仍只有 `run_code`；紧凑 SDK 只包含 `search_tools`、`describe_tools` 与 eager binding。Search 会列出轻量目录或按需排序，describe 再返回目标精确 schema 与 SDK 片段，后续程序调用 `tools[exactName](arguments)`。
+模型可直接调用 `run_code` 和已准入的原生例外；紧凑 SDK 只包含 `search_tools`、`describe_tools` 与 eager binding。Search 会列出轻量目录或按需排序，describe 再返回目标精确 schema 与 SDK 片段，后续程序调用 `tools[exactName](arguments)`。
 
 ### Token 与 KV Cache 影响
 

@@ -9,16 +9,16 @@ import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { Scope } from '@deepseek-ai/dsh-scope'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import { mountSessions, sessionFor, nativeExceptions, Prompt as SystemPrompt, ToolRuntime } from './registry-fixture.ts'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import * as NativeExecutor from '../src/native.ts'
 import * as CodeExecutor from '../src/ptc.ts'
-import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
+import { PtcRuntime, PtcInspectableValue } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
-import ToolRuntime, { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { RUN_CODE_NAME, defineTool } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import {
   Config,
   DESCRIBE_TOOLS_NAME,
@@ -29,6 +29,10 @@ import {
   name,
 } from '../src/index.ts'
 
+function assemble(ctx: Context, agent: Agent) {
+  return ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) })
+}
+
 const signal = new AbortController().signal
 
 /** Scriptable runtime whose bridge functions are real ToolRuntime bindings. */
@@ -37,7 +41,7 @@ class FakeRuntime extends PtcRuntime {
   readonly isolation = 'fake'
   get programFormat(): 'function-body' | 'repl' { return this.format }
   readonly format: 'function-body' | 'repl'
-  behavior: (request: PtcRunRequest) => Promise<PtcRunResult> = () => Promise.resolve({ logs: [] })
+  behavior: (request: PtcRunRequest) => Promise<PtcRunResult> = () => Promise.resolve({ output: [] })
 
   constructor(ctx: Context, config: { language?: string; programFormat?: 'function-body' | 'repl' } = {}) {
     super(ctx)
@@ -65,6 +69,7 @@ interface Mounted {
 /** Build one host catalog and mount the plugin inside an agent scope. */
 async function mount(config: Config = {}, options: { language?: string; programFormat?: 'function-body' | 'repl'; mode?: 'native' | 'ptc'; runtime?: boolean; ptcNativeTools?: string[] } = {}): Promise<Mounted> {
   const ctx = new Context()
+  await mountSessions(ctx)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, {})
@@ -102,7 +107,7 @@ async function mount(config: Config = {}, options: { language?: string; programF
     }),
   ]) ctx.tools.register(definition)
 
-  const session = Session.create(SessionId('discovery-agent'))
+  const session = await sessionFor(ctx, 'discovery-agent')
   const agent = { id: session.id, session } as Agent
   let scope!: Scope
   await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner, agent) },
@@ -116,33 +121,37 @@ async function mount(config: Config = {}, options: { language?: string; programF
 }
 
 /** Execute one discovery tool as a nested Code Mode call. */
-async function nested(mounted: Mounted, toolName: string, args: unknown, toolSet?: ResolvedToolSet) {
+async function nested(mounted: Mounted, toolName: string, args: unknown, toolStep = ToolStep.capture(mounted.ctx.tools, mounted.agent)) {
   if (mounted.runtime === undefined) throw new Error('nested Code Mode test requires a runtime')
   mounted.runtime.behavior = async (request) => {
     const tools = request.bindings.find(binding => binding.global === 'tools')
     if (tools === undefined) throw new Error('missing tools binding')
-    return { logs: [], value: await tools.functions[toolName]!(args) }
+    return { output: [{ type: 'text', text: JSON.stringify(unwrap(await tools.functions[toolName]!(args))) }] }
   }
   const batch = await mounted.ctx.tools.execute({
     calls: [{ type: 'tool-call', id: ToolCallId('outer'), name: RUN_CODE_NAME,
       arguments: JSON.stringify({ code: 'return null', description: 'test discovery' }) }],
-    agent: mounted.agent, signal, ...toolSet === undefined ? {} : { toolSet },
+    agent: mounted.agent, signal, toolStep,
   })
   return batch.results[0]!.result
+}
+
+function unwrap(result: unknown) {
+  return result instanceof PtcInspectableValue ? result.value : result
 }
 
 function valueOf(result: Awaited<ReturnType<typeof nested>>) {
   if (result.isError) throw new Error(result.error.message)
   expect(result.isError).toBe(false)
-  const outer = result.value as { result?: unknown }
-  return outer.result
+  const outer = result.value as { logs: string[] }
+  return JSON.parse(outer.logs.join(''))
 }
 
 /** Execute one ordinary model tool call without the Code transport. */
-async function direct(mounted: Mounted, toolName: string, args: unknown, toolSet?: ResolvedToolSet) {
+async function direct(mounted: Mounted, toolName: string, args: unknown, toolStep = ToolStep.capture(mounted.ctx.tools, mounted.agent)) {
   const batch = await mounted.ctx.tools.execute({
     calls: [{ type: 'tool-call', id: ToolCallId('direct-' + toolName), name: toolName, arguments: JSON.stringify(args) }],
-    agent: mounted.agent, signal, ...toolSet === undefined ? {} : { toolSet },
+    agent: mounted.agent, signal, toolStep,
   })
   return batch.results[0]!.result
 }
@@ -154,38 +163,26 @@ function directValue(result: Awaited<ReturnType<typeof direct>>) {
 }
 
 describe('dsh-progressive-tools', () => {
-  it.skipIf(process.env.DSH_FORK_PTC_NATIVE !== '1')('preserves core PTC native exceptions even when disclosure rules defer them', async () => {
+  it('requires registry support for PTC native exceptions and preserves deferred exceptions', async () => {
+    if (!nativeExceptions) {
+      const mounted = await mount()
+      try {
+        expect(() => new CodeExecutor.ProgressivePtcRegistry(mounted.ctx, { ptcNativeTools: ['read_file'] }))
+          .toThrow(/directCallInstruction/)
+      } finally { await mounted.ctx.fiber.dispose() }
+      return
+    }
     const mounted = await mount({}, { mode: 'ptc', ptcNativeTools: ['read_file', 'missing'] })
     try {
-      const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+      const assembly = await assemble(mounted.ctx, mounted.agent)
       expect(assembly.tools.map(tool => tool.name)).toEqual(['read_file', RUN_CODE_NAME])
       expect(directValue(await direct(mounted, 'read_file', { path: 'native.txt' }))).toEqual({ text: 'read:native.txt' })
       expect((await direct(mounted, 'write_file', { path: 'x', text: 'x' })).error?.info?.code).toBe('UNKNOWN_TOOL')
       expect(valueOf(await nested(mounted, 'read_file', { path: 'nested.txt' }))).toEqual({ text: 'read:nested.txt' })
 
-      const removeConditional = mounted.scope.ctx.tools.register(defineTool({
-        name: 'read_file', description: 'Conditional native exception.',
-        parameters: { path: { type: 'string', required: true } },
-        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-        execute: async args => args.path,
-      }), { when: context => context.modelSelection.model === 'enabled' })
-      for (const model of ['enabled', 'disabled']) {
-        const toolSet = await mounted.ctx.tools.resolve({ agent: mounted.agent, modelSelection: { provider: 'fixture', model }, signal })
-        const current = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent, toolSet })
-        expect(current.tools.some(tool => tool.name === 'read_file')).toBe(model === 'enabled')
-        const directResult = await direct(mounted, 'read_file', { path: model }, toolSet)
-        expect(directResult.isError).toBe(model !== 'enabled')
-        if (model === 'enabled') {
-          expect(directValue(directResult)).toBe(model)
-          expect(valueOf(await nested(mounted, 'read_file', { path: model }, toolSet))).toBe(model)
-        } else {
-          await expect(nested(mounted, 'read_file', { path: model }, toolSet).then(valueOf)).rejects.toThrow(/not a function/)
-        }
-        toolSet.dispose()
-      }
-      removeConditional()
+      expect(assembly.sections.find(section => section.name === 'tools:ptc-only')?.text).toContain('read_file')
       mounted.scope.ctx.tools.restrict({ deny: ['read_file'] })
-      const restricted = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+      const restricted = await assemble(mounted.ctx, mounted.agent)
       expect(restricted.tools.map(tool => tool.name)).toEqual([RUN_CODE_NAME])
       expect((await direct(mounted, 'read_file', { path: 'hidden.txt' })).error?.info?.code).toBe('UNKNOWN_TOOL')
     } finally {
@@ -229,7 +226,7 @@ describe('dsh-progressive-tools', () => {
       execute: () => Promise.resolve(name),
     }))
     const check = async (eager: string[], deferred: string[]) => {
-      const assembly = await ctx.systemPrompt.assemble({ scope: agent })
+      const assembly = await assemble(ctx, agent)
       const surface = mode === 'native' ? assembly.tools.map(tool => tool.name)
         : (assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? '')
       for (const name of [...eager, SEARCH_TOOLS_NAME, DESCRIBE_TOOLS_NAME]) expect(surface).toContain(name)
@@ -260,7 +257,8 @@ describe('dsh-progressive-tools', () => {
       await check(['web_search', 'future_a', 'literal.[x]', 'own_rule', 'mcp__fixture__promoted'],
         ['read_file', 'write_file', 'future_ab', 'literalXx', 'own_default', 'mcp__fixture__default'])
       if (mode === 'native') expect(await call(INVOKE_TOOL_NAME, { name: 'own_default', arguments: {} })).toBe('own_default')
-      const other = { id: SessionId('rules-other'), session: Session.create(SessionId('rules-other')) } as Agent
+      const other = { id: SessionId('rules-other'), session: await sessionFor(ctx, 'rules-other') } as Agent
+      await createScope(ctx, other).ctx.plugin(NativeExecutor)
       expect(ctx.tools.get('future_a', other)).toBeUndefined()
       expect(ctx.tools.get('own_default', other)).toBeUndefined()
       for (const dispose of remove) dispose()
@@ -276,7 +274,7 @@ describe('dsh-progressive-tools', () => {
       output: { schema: { type: 'boolean' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }, execute: () => Promise.resolve(true),
     }))
     try {
-      const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+      const assembly = await assemble(mounted.ctx, mounted.agent)
       if (mode === 'native') expect(assembly.tools.find(tool => tool.name === 'own_eager')).toMatchObject({ name: 'own_eager' })
       else expect(assembly.sections.find(section => section.name === 'tools:sdk')?.text).toContain('own_eager')
       expect(assembly.tools.find(tool => tool.name === 'own_eager')?.deferLoading).not.toBe(true)
@@ -308,7 +306,7 @@ describe('dsh-progressive-tools', () => {
     }))
     const removeMcp = register(ctx, 'mcp__fixture__echo')
     try {
-      const before = await ctx.systemPrompt.assemble({ scope: agent })
+      const before = await assemble(ctx, agent)
       const names = before.tools.map(tool => tool.name)
       const sdk = before.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
       for (const ordinary of ['read_file', 'write_file', 'web_search']) {
@@ -332,22 +330,22 @@ describe('dsh-progressive-tools', () => {
         expect(await call(INVOKE_TOOL_NAME, { name: 'mcp__fixture__echo', arguments: { message: 'fallback' } })).toBe('fallback')
       }
       const removeOrdinary = register(scope.ctx, 'local_echo')
-      const changed = await ctx.systemPrompt.assemble({ scope: agent })
+      const changed = await assemble(ctx, agent)
       expect(JSON.stringify(changed)).toContain('local_echo')
-      const other = { id: SessionId('other'), session: Session.create(SessionId('other')) } as Agent
+      const other = { id: SessionId('other'), session: await sessionFor(ctx, 'other') } as Agent
       let otherScope!: Scope
       await ctx.plugin(Object.assign((inner: Context) => { otherScope = createScope(inner, other) }, { inject: ['tools', 'systemPrompt'] }))
       await otherScope.ctx.plugin(mode === 'native' ? NativeExecutor : CodeExecutor)
       const [, otherAssembly] = await Promise.all([
-        ctx.systemPrompt.assemble({ scope: agent }), ctx.systemPrompt.assemble({ scope: other }),
+        assemble(ctx, agent), assemble(ctx, other),
       ])
       expect(JSON.stringify(otherAssembly)).not.toContain('local_echo')
       removeOrdinary()
       removeMcp()
-      expect(await ctx.systemPrompt.assemble({ scope: agent })).toEqual(before)
+      expect(JSON.stringify(await assemble(ctx, agent))).toEqual(JSON.stringify(before))
       expect(await call(SEARCH_TOOLS_NAME, {})).toMatchObject({ total: 0, matches: [] })
       await mounted.row.dispose()
-      expect(ctx.tools.get(SEARCH_TOOLS_NAME, agent)).toBeUndefined()
+      expect(() => ctx.tools.get(SEARCH_TOOLS_NAME, agent)).toThrow(/registry is unavailable/)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -356,6 +354,7 @@ describe('dsh-progressive-tools', () => {
   it('declares its exact dependencies, validates config, and mounts globally', async () => {
     expect(inject).toEqual(['tools', 'systemPrompt', 'llm'])
     const ctx = new Context()
+    await mountSessions(ctx)
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime, {})
@@ -371,13 +370,13 @@ describe('dsh-progressive-tools', () => {
     expect(plainAfter.sections.find(section => section.name === 'tools:progressive-disclosure'))
       .toBeDefined()
 
-    const session = Session.create(SessionId('global-mount'))
+    const session = await sessionFor(ctx, 'global-mount')
     const agent = { id: session.id, session } as unknown as Agent
     let scope!: Scope
     await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner, agent) },
       { inject: ['tools', 'systemPrompt'] }))
     await scope.ctx.plugin(NativeExecutor)
-    const assembly = await ctx.systemPrompt.assemble({ scope: agent })
+    const assembly = await assemble(ctx, agent)
     expect(assembly.tools.map(tool => tool.name).sort())
       .toEqual([DESCRIBE_TOOLS_NAME, INVOKE_TOOL_NAME, SEARCH_TOOLS_NAME].sort())
     await ctx.fiber.dispose()
@@ -385,7 +384,7 @@ describe('dsh-progressive-tools', () => {
 
   it('stabilizes Native wire tools and supports direct-first standard calls without code runtime', async () => {
     const mounted = await mount({}, { mode: 'native', runtime: false })
-    const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const assembly = await assemble(mounted.ctx, mounted.agent)
     expect(assembly.tools.map(tool => tool.name).sort()).toEqual([DESCRIBE_TOOLS_NAME, INVOKE_TOOL_NAME, SEARCH_TOOLS_NAME].sort())
     expect(assembly.sections.find(section => section.name === 'tools:progressive-disclosure')?.text)
       .toContain('ordinary tool call')
@@ -420,7 +419,7 @@ describe('dsh-progressive-tools', () => {
       maxToolNameChars: 5,
       maxResultBytes: 512,
     }, { mode })
-    const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const assembly = await assemble(mounted.ctx, mounted.agent)
     const directSchemas = mode === 'ptc' ? '' : JSON.stringify(assembly.tools)
     const sdk = mode === 'native'
       ? ''
@@ -440,7 +439,7 @@ describe('dsh-progressive-tools', () => {
 
   it('keeps the Native request prefix byte-stable across hidden catalog changes', async () => {
     const mounted = await mount({}, { mode: 'native', runtime: false })
-    const before = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const before = await assemble(mounted.ctx, mounted.agent)
     const prefix = JSON.stringify({ sections: before.sections, tools: before.tools })
     const initial = directValue(await direct(mounted, SEARCH_TOOLS_NAME, { query: 'probe' })) as {
       total: number
@@ -456,7 +455,7 @@ describe('dsh-progressive-tools', () => {
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       execute: args => Promise.resolve('probe:' + args.target),
     }))
-    const added = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const added = await assemble(mounted.ctx, mounted.agent)
     expect(JSON.stringify({ sections: added.sections, tools: added.tools })).toBe(prefix)
     const found = directValue(await direct(mounted, SEARCH_TOOLS_NAME, { query: 'probe' })) as {
       matches: { name: string; description: string }[]
@@ -468,7 +467,7 @@ describe('dsh-progressive-tools', () => {
     expect(directValue(await direct(mounted, 'win_terminal_probe', { target: 'pwsh' }))).toBe('probe:pwsh')
 
     dispose()
-    const removed = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const removed = await assemble(mounted.ctx, mounted.agent)
     expect(JSON.stringify({ sections: removed.sections, tools: removed.tools })).toBe(prefix)
     const unavailable = await direct(mounted, 'win_terminal_probe', { target: 'pwsh' })
     expect(unavailable).toMatchObject({ isError: true, error: { info: { code: 'UNKNOWN_TOOL' } } })
@@ -476,7 +475,7 @@ describe('dsh-progressive-tools', () => {
   it('keeps the PTC request prefix stable across hidden catalog changes', async () => {
     for (const mode of ['ptc'] as const) {
       const mounted = await mount({}, { mode })
-      const before = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+      const before = await assemble(mounted.ctx, mounted.agent)
       const prefix = JSON.stringify({ sections: before.sections, tools: before.tools })
       const dispose = mounted.ctx.tools.register(defineTool({
         name: 'dynamic_' + mode,
@@ -485,7 +484,7 @@ describe('dsh-progressive-tools', () => {
         output: { schema: { type: 'boolean' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
         execute: () => Promise.resolve(true),
       }))
-      const after = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+      const after = await assemble(mounted.ctx, mounted.agent)
       expect(JSON.stringify({ sections: after.sections, tools: after.tools })).toBe(prefix)
       dispose()
     }
@@ -494,10 +493,10 @@ describe('dsh-progressive-tools', () => {
     const mounted = await mount({ eagerTools: ['read_file'] })
     const eagerSearch = valueOf(await nested(mounted, SEARCH_TOOLS_NAME, { query: '*' })) as { matches: { name: string }[] }
     expect(eagerSearch.matches.map(match => match.name)).not.toContain('read_file')
-    const compact: PromptAssembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const compact: PromptAssembly = await assemble(mounted.ctx, mounted.agent)
     const sdk = compact.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
     const firstPrompt = JSON.stringify(compact.sections)
-    const assembledAgain: PromptAssembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const assembledAgain: PromptAssembly = await assemble(mounted.ctx, mounted.agent)
     const secondPrompt = JSON.stringify(assembledAgain.sections)
 
     expect(secondPrompt).toBe(firstPrompt)
@@ -519,27 +518,23 @@ describe('dsh-progressive-tools', () => {
     const native = await mount({}, { mode: 'native', runtime: false })
     await expect(native.ctx.systemPrompt.assemble({ scope: native.agent })).resolves.toBeDefined()
     const code = await mount({}, { mode: 'ptc', runtime: false })
-    await expect(code.ctx.systemPrompt.assemble({ scope: code.agent })).rejects.toThrow(/executor is unavailable/)
+    await expect(async () => assemble(code.ctx, code.agent)).rejects.toThrow(/unavailable|registry/i)
   })
 
   it.each(['function-body', 'repl'] as const)('uses %s runtime syntax in assembly and describe SDKs', async (programFormat) => {
     const mounted = await mount({}, { mode: 'ptc', programFormat })
-    const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    const assembly = await assemble(mounted.ctx, mounted.agent)
     const described = valueOf(await nested(mounted, DESCRIBE_TOOLS_NAME, { names: ['web_search'] })) as { sdk: string }
     for (const sdk of [assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? '', described.sdk]) {
       expect(sdk.includes('body of an async TypeScript function')).toBe(programFormat === 'function-body')
-      expect(sdk.includes('Only values emitted as program output enter the conversation.')).toBe(programFormat === 'repl')
+      expect(sdk.includes('the program to execute')).toBe(programFormat === 'repl')
     }
     await mounted.ctx.fiber.dispose()
   })
 
-  it('renders the compact SDK in the active runtime language', async () => {
+  it('rejects a runtime language the PTC registry cannot execute', async () => {
     const mounted = await mount({}, { language: 'python' })
-    const sdk = (await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent }))
-      .sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expect(sdk).toContain('class Tools(Protocol)')
-    expect(sdk).toContain('async def search_tools')
-    expect(sdk).not.toContain('interface ToolArgsMap')
+    await expect(assemble(mounted.ctx, mounted.agent)).rejects.toThrow(/typescript/i)
   })
 
   it('searches the current scoped catalog deterministically with complete-result bounds', async () => {
@@ -623,7 +618,7 @@ describe('dsh-progressive-tools', () => {
 
   it('keeps hidden tools executable through the ordinary nested policy pipeline', async () => {
     const mounted = await mount()
-    await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })
+    await assemble(mounted.ctx, mounted.agent)
     const directDenied = await direct(mounted, 'web_search', { query: 'direct-code' })
     expect(directDenied).toMatchObject({ isError: true, error: { info: { code: 'UNKNOWN_TOOL' } } })
     const seen: string[] = []
@@ -635,7 +630,7 @@ describe('dsh-progressive-tools', () => {
     if (mounted.runtime === undefined) throw new Error('nested Code Mode test requires a runtime')
     mounted.runtime.behavior = async (request) => {
       const tools = request.bindings.find(binding => binding.global === 'tools')!
-      return { logs: [], value: await tools.functions.web_search!({ query: 'fresh' }) }
+      return { output: [{ type: 'text', text: JSON.stringify(unwrap(await tools.functions.web_search!({ query: 'fresh' }))) }] }
     }
     const result = await direct(mounted, RUN_CODE_NAME, {
       code: 'return tools.web_search({ query: "fresh" })', description: 'call discovered tool',
@@ -650,9 +645,8 @@ describe('dsh-progressive-tools', () => {
   it('unwinds tools and the SDK transform with its fiber', async () => {
     const mounted = await mount()
     await mounted.row.dispose()
-    expect(mounted.ctx.tools.get(SEARCH_TOOLS_NAME, mounted.agent)).toBeUndefined()
-    expect(mounted.ctx.tools.get(DESCRIBE_TOOLS_NAME, mounted.agent)).toBeUndefined()
-    await expect(mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })).rejects.toThrow(/unavailable/)
+    expect(() => mounted.ctx.tools.get(SEARCH_TOOLS_NAME, mounted.agent)).toThrow(/registry is unavailable/)
+    await expect(async () => assemble(mounted.ctx, mounted.agent)).rejects.toThrow(/unavailable|registry/i)
 
   })
 
@@ -674,46 +668,38 @@ describe('dsh-progressive-tools', () => {
       const result = await call(mounted, DESCRIBE_TOOLS_NAME, { names: [name] })
       expect(result).toMatchObject({
         isError: true,
-        error: { message: `${name} is a discovery control, not a deferred tool; describe_tools only describes deferred tools` },
+        error: { message: expect.stringContaining(`${name} is a discovery control, not a deferred tool; describe_tools only describes deferred tools`) },
       })
     }
   })
 
-  it.each(['native', 'ptc'] as const)('honors step conditions in %s declarations, discovery and dispatch', async mode => {
-    const mounted = await mount({ eagerTools: ['conditional_eager'] }, { mode })
+  it.each(['native', 'ptc'] as const)('pins %s discovery to definitions still live in the captured step', async mode => {
+    const mounted = await mount({}, { mode })
+    const { ctx, agent } = mounted
+    const step = ToolStep.capture(ctx.tools, agent)
+    await ctx.systemPrompt.assemble({ scope: agent, toolStep: step })
+    expect(ctx.progressiveTools.definitions(undefined, step).some(tool => tool.name === 'read_file')).toBe(true)
+    expect(ctx.progressiveTools.definitions({}, step)).toEqual([])
     let executed = 0
-    for (const name of ['conditional_deferred', 'conditional_eager']) {
-      mounted.ctx.tools.register(defineTool({
-        name, description: 'Conditionally admitted capability.', parameters: {},
-        output: { schema: { type: 'integer' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
-        execute: async () => ++executed,
-      }), { when: context => context.modelSelection.model === 'enabled' })
-    }
-    for (const model of ['disabled', 'enabled', 'disabled']) {
-      const toolSet = await mounted.ctx.tools.resolve({ agent: mounted.agent, modelSelection: { provider: 'fixture', model }, signal })
-      const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.agent, toolSet })
-      const surface = mode === 'native' ? JSON.stringify(assembly.tools) : assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-      expect(surface.includes('conditional_eager')).toBe(model === 'enabled')
-      expect(surface).not.toContain('conditional_deferred')
-      const call = async (name: string, args: unknown) => mode === 'native'
-        ? directValue(await direct(mounted, name, args, toolSet)) : valueOf(await nested(mounted, name, args, toolSet))
-      const found = await call(SEARCH_TOOLS_NAME, {}) as { matches: { name: string }[] }
-      expect(found.matches.some(tool => tool.name === 'conditional_deferred')).toBe(model === 'enabled')
-      const describeEager = call(DESCRIBE_TOOLS_NAME, { names: ['conditional_eager'] })
-      if (model === 'enabled') {
-        await expect(describeEager).rejects.toThrow('conditional_eager is already declared directly; call it without describe_tools')
-        expect(await call(DESCRIBE_TOOLS_NAME, { names: ['conditional_deferred'] })).toMatchObject({ tools: [{ name: 'conditional_deferred' }] })
-        await call('conditional_deferred', {})
-        if (mode === 'native') await call(INVOKE_TOOL_NAME, { name: 'conditional_deferred', arguments: {} })
-      } else {
-        await expect(describeEager).rejects.toThrow(/describe_tools received unknown or unavailable tool$/)
-        await expect(call(DESCRIBE_TOOLS_NAME, { names: ['conditional_deferred'] })).rejects.toThrow(/unknown or unavailable/)
-        await expect(call('conditional_deferred', {})).rejects.toThrow(mode === 'native' ? /unknown tool/ : /not a function/)
-        if (mode === 'native') await expect(call(INVOKE_TOOL_NAME, { name: 'conditional_deferred', arguments: {} })).rejects.toThrow(/unknown or unavailable/)
-      }
-      toolSet.dispose()
-    }
-    expect(executed).toBe(mode === 'native' ? 2 : 1)
+    const remove = mounted.scope.ctx.tools.register(defineTool({
+      name: 'read_file', description: 'Replacement reader.', parameters: {},
+      output: { schema: { type: 'integer' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+      execute: async () => ++executed,
+    }))
+    const call = async (name: string, args: unknown, current = step) => mode === 'native'
+      ? directValue(await direct(mounted, name, args, current)) : valueOf(await nested(mounted, name, args, current))
+    const found = await call(SEARCH_TOOLS_NAME, {}) as { matches: { name: string }[] }
+    expect(found.matches.map(tool => tool.name)).not.toContain('read_file')
+    await expect(call(DESCRIBE_TOOLS_NAME, { names: ['read_file'] })).rejects.toThrow(/unknown or unavailable/)
+    await expect(call('read_file', {})).rejects.toThrow()
+    if (mode === 'native') await expect(call(INVOKE_TOOL_NAME, { name: 'read_file', arguments: {} })).rejects.toThrow(/unknown or unavailable/)
+    expect(executed).toBe(0)
+    const next = ToolStep.capture(ctx.tools, agent)
+    await ctx.systemPrompt.assemble({ scope: agent, toolStep: next })
+    expect(await call('read_file', {}, next)).toBe(1)
+    remove()
+    await expect(call(DESCRIBE_TOOLS_NAME, { names: ['read_file'] }, next)).rejects.toThrow(/unknown or unavailable/)
+    await ctx.fiber.dispose()
   })
 
   it('forwards native batch identities and nested turn completion', async () => {
@@ -738,6 +724,6 @@ describe('dsh-progressive-tools', () => {
   it('validates eager tool configuration and current scope visibility', async () => {
     await expect(mount({ eagerTools: ['read_file', 'read_file'] })).rejects.toThrow(/duplicate/)
     const mounted = await mount({ eagerTools: ['missing'] })
-    await expect(mounted.ctx.systemPrompt.assemble({ scope: mounted.agent })).rejects.toThrow(/not visible/)
+    await expect(assemble(mounted.ctx, mounted.agent)).rejects.toThrow(/not visible/)
   })
 })

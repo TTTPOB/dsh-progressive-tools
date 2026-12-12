@@ -84,7 +84,7 @@ try {
   ctx.baseUrl = pathToFileURL(profileDir).href + '/'
   await ctx.plugin(Loader)
   if (pkgName === 'dsh-progressive-tools') {
-    for (const service of ['system-prompt', 'llm', 'tools']) await ctx.plugin((await import('@deepseek-ai/dsh-' + service)).default)
+    for (const service of ['session-data-persisted', 'session-projection', 'system-prompt', 'llm', 'tools']) await ctx.plugin((await import('@deepseek-ai/dsh-' + service)).default)
   } else if (pkgName === 'dsh-workspace-envrc') {
     await ctx.plugin((await import('@deepseek-ai/dsh-agent')).default)
     await ctx.loader.create({ id: 'overlay-provider', name: 'dsh-workspace-overlay', config: { trustWorkspaceConfig: false, watchWorkspaceConfig: false } })
@@ -92,36 +92,39 @@ try {
   await ctx.loader.create({ id: 'built-entry', name: pkgName, config: pkgName === 'dsh-workspace-overlay' ? { trustWorkspaceConfig: false, watchWorkspaceConfig: false } : {} })
   await ctx.loader.await()
   if (pkgName === 'dsh-progressive-tools') {
-    const forkPtc = process.env.DSH_FORK_PTC_NATIVE === '1'
-    if (forkPtc) {
-      const { PtcRuntime } = await import('@deepseek-ai/dsh-ptc-runtime')
-      class DirectCallRuntime extends PtcRuntime {
-        language = 'typescript'
-        isolation = 'consumer-fixture'
-        resolve(request) { return { ...request, cwd: process.cwd(), timeoutMs: 1000 } }
-        async run() { throw new Error('Direct native exception must not enter the PTC runtime') }
+    const { PtcRuntime } = await import('@deepseek-ai/dsh-ptc-runtime')
+    class EchoRuntime extends PtcRuntime {
+      language = 'typescript'
+      isolation = 'consumer-fixture'
+      resolve(request) { return { ...request, cwd: process.cwd(), timeoutMs: 1000 } }
+      async run(request) {
+        const tools = request.bindings.find(binding => binding.global === 'tools')
+        const text = await tools.functions.packed_echo({ value: 'packed result' })
+        return { output: [{ type: 'text', text }] }
       }
-      await ctx.plugin(DirectCallRuntime)
     }
-    await ctx.loader.create({ id: 'built-executor', name: pkgName + (forkPtc ? '/ptc' : '/native'),
-      config: forkPtc ? { ptcNativeTools: ['packed_echo'] } : {} })
+    await ctx.plugin(EchoRuntime)
+    await ctx.loader.create({ id: 'built-registry', name: pkgName + '/ptc', config: {} })
     await ctx.loader.await()
     const { defineTool } = await import('@deepseek-ai/dsh-tools')
+    const { ToolStep } = await import('@deepseek-ai/dsh-tools/pipeline')
     const { ToolCallId } = await import('@deepseek-ai/dsh-llm')
     ctx.tools.register(defineTool({
-      name: 'packed_echo', description: 'Echo through the packed native executor.',
+      name: 'packed_echo', description: 'Echo through a deferred binding.',
       parameters: { value: { type: 'string', required: true } },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       execute: async args => args.value,
     }))
-    const assembly = await ctx.systemPrompt.assemble()
-    assert(assembly.tools.some(tool => tool.name === (forkPtc ? 'run_code' : 'search_tools')), 'Packed executor not declared')
-    assert.equal(assembly.tools.some(tool => tool.name === 'packed_echo'), forkPtc, 'Packed exception admission differs')
+    const agent = { ctx, id: 'consumer' }
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) })
+    assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code'])
+    const sdk = assembly.sections.find(section => section.name === 'tools:sdk').text
+    assert(sdk.includes('search_tools') && !sdk.includes('packed_echo'))
     const batch = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId('packed-invoke'), name: forkPtc ? 'packed_echo' : 'invoke_tool', arguments: JSON.stringify(forkPtc ? { value: 'packed result' } : { name: 'packed_echo', arguments: { value: 'packed result' } }) }],
+      calls: [{ type: 'tool-call', id: ToolCallId('packed-invoke'), name: 'run_code', arguments: JSON.stringify({ description: 'Echo', code: 'inspect(await tools.packed_echo({value:"packed result"}))' }) }],
       signal: new AbortController().signal,
     })
-    assert.deepEqual(batch.results.map(result => result.result.value), ['packed result'])
+    assert.deepEqual(batch.results[0].result.value?.logs, ['packed result'], JSON.stringify(batch.results))
   }
   assert(ctx.get(pkgName === 'dsh-workspace-overlay' ? 'workspaceCordis' : pkgName === 'dsh-workspace-envrc' ? 'workspaceEnvrc' : 'tools'), 'Built provider did not activate')
   const entries = composeEntries([...profile.layers.map(layer => layer.patches), profile.patches])
